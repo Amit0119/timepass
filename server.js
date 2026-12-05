@@ -8,8 +8,13 @@ const crypto = require('crypto');
 const webpush = require('web-push');
 
 const app = express();
+app.set('trust proxy', 1);
+
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, {
+  pingTimeout: 25000,
+  pingInterval: 15000
+});
 
 // ================= SECURITY HEADERS & MIDDLEWARE =================
 
@@ -26,17 +31,25 @@ app.use(express.json({ limit: '32kb' }));
 app.use(express.urlencoded({ extended: true, limit: '32kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-const useDB = Boolean(process.env.DATABASE_URL);
+let useDB = Boolean(process.env.DATABASE_URL);
 let pool = null;
 
 if (useDB) {
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false }
+    ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+  });
+
+  // Prevent process crash when Neon closes idle connections
+  pool.on('error', (err) => {
+    console.error('PostgreSQL pool idle error:', err.message);
   });
 }
 
-// Local Memory Fallback Stores (used when DATABASE_URL is not set)
+// Local Memory Fallback Stores (used when DATABASE_URL is not set or DB init fails)
 const memoryUsers = [];
 const memoryFriendships = [];
 const memoryMessages = [];
@@ -44,10 +57,40 @@ const memorySubscriptions = new Map();
 const memoryMedia = new Map();
 let msgIdCounter = 1;
 
-const MASTER_RECOVERY_PIN = process.env.MASTER_RECOVERY_PIN || '0119';
+// In-memory caches to eliminate SQL query storms during real-time events
+const friendshipCache = new Set(); // "usera|userb" (sorted lowercase)
+const userTokenVersions = new Map(); // lowerUsername -> integer version
+const activeCalls = new Map(); // lowerUsername -> { partnerLower, partnerName, status, isVideo }
+
+// Optional admin recovery override ONLY when explicitly configured in environment
+const ENV_MASTER_PIN = (process.env.MASTER_RECOVERY_PIN || '').trim();
+const DEFAULT_INITIAL_PIN = '0119';
 const LOCAL_VAPID_FILE = path.join(__dirname, '.vapid.json');
+
 let vapidKeys = null;
 let tokenSecret = process.env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+
+// ================= WEBRTC ICE SERVERS CONFIG =================
+
+function getRtcIceServers() {
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  // Add TURN relay server if configured via Render environment variables
+  if (process.env.TURN_URL) {
+    const turnUrls = process.env.TURN_URL.split(',').map(u => u.trim()).filter(Boolean);
+    if (turnUrls.length > 0) {
+      const turnEntry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
+      if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+      servers.push(turnEntry);
+    }
+  }
+  return servers;
+}
 
 // ================= SHARED CUSTOM GAME SONGS STORE =================
 
@@ -100,7 +143,7 @@ const sharedExtras = {
   chaosMode: false,
   handsHolding: {},
   pet: {
-    names: {}, // Each user keeps their own independent pet name (lowerUsername -> custom name)
+    names: {},
     level: 1,
     xp: 0,
     hunger: 82,
@@ -246,6 +289,12 @@ const serverGameState = {
     matched: false
   },
   ytVideoId: null,
+  ytState: {
+    videoId: null,
+    action: 'pause',
+    timeSec: 0,
+    updatedAt: 0
+  },
   doodleStrokes: []
 };
 
@@ -311,9 +360,11 @@ function resetAllGameState() {
     matched: false
   };
   serverGameState.ytVideoId = null;
+  serverGameState.ytState = { videoId: null, action: 'pause', timeSec: 0, updatedAt: 0 };
   serverGameState.doodleStrokes = [];
   sharedExtras.handsHolding = {};
   sharedExtras.chaosMode = false;
+  activeCalls.clear();
   clearGameAudioMemory();
 }
 
@@ -429,15 +480,24 @@ function verifySecret(plain, stored) {
   return crypto.timingSafeEqual(derived, originalBuf);
 }
 
-function createAuthToken(username) {
+function getTokenVersion(username) {
+  const clean = String(username || '').toLowerCase().trim();
+  return userTokenVersions.get(clean) || 1;
+}
+
+function createAuthToken(username, versionOverride = null) {
   const clean = String(username).toLowerCase().trim();
-  const sig = crypto.createHmac('sha256', tokenSecret).update(clean).digest('hex');
-  return `${clean}.${sig}`;
+  const ver = versionOverride !== null ? Number(versionOverride) : getTokenVersion(clean);
+  const payload = `${clean}:${ver}`;
+  const sig = crypto.createHmac('sha256', tokenSecret).update(payload).digest('hex');
+  return `${clean}.${ver}.${sig}`;
 }
 
 function verifyAuthToken(username, token) {
   if (!username || !token || typeof token !== 'string') return false;
-  const expected = createAuthToken(username);
+  const clean = String(username).toLowerCase().trim();
+  const currentVer = getTokenVersion(clean);
+  const expected = createAuthToken(clean, currentVer);
   const a = Buffer.from(token);
   const b = Buffer.from(expected);
   if (a.length !== b.length) return false;
@@ -446,8 +506,8 @@ function verifyAuthToken(username, token) {
 
 const authAttempts = new Map();
 function checkRateLimit(req, res) {
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const ip = forwarded || req.socket.remoteAddress || 'local';
+  // Uses Express trust proxy safely instead of trusting spoofable raw headers
+  const ip = req.ip || req.socket.remoteAddress || 'local';
   const now = Date.now();
 
   if (authAttempts.size > 500) {
@@ -491,12 +551,17 @@ function safeDecodeHeader(val) {
   }
 }
 
+function getFriendshipCacheKey(userA, userB) {
+  const a = String(userA || '').toLowerCase();
+  const b = String(userB || '').toLowerCase();
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+
 async function initDB() {
   if (!useDB) {
     vapidKeys = loadOrCreateLocalVapidKeys();
-    tokenSecret = process.env.TOKEN_SECRET || crypto.createHash('sha256').update(vapidKeys.privateKey).digest('hex');
     webpush.setVapidDetails('mailto:admin@miniworld.app', vapidKeys.publicKey, vapidKeys.privateKey);
-    console.log('Running in local memory mode with persistent VAPID & security keys.');
+    console.log('Running in local memory mode.');
     return;
   }
 
@@ -507,6 +572,7 @@ async function initDB() {
         username VARCHAR(50) UNIQUE NOT NULL,
         password VARCHAR(255) NOT NULL,
         recovery_code VARCHAR(255) DEFAULT '0119',
+        token_version INTEGER DEFAULT 1,
         last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
@@ -569,9 +635,11 @@ async function initDB() {
       );
     `);
 
+    // Safe schema migrations for existing databases
     await pool.query(`ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255);`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_code VARCHAR(255) DEFAULT '0119';`);
     await pool.query(`ALTER TABLE users ALTER COLUMN recovery_code TYPE VARCHAR(255);`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1;`);
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP;`);
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS username VARCHAR(50);`);
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS recipient VARCHAR(50);`);
@@ -581,6 +649,37 @@ async function initDB() {
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS msg_type VARCHAR(20) DEFAULT 'text';`);
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64) DEFAULT NULL;`);
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_viewed BOOLEAN DEFAULT FALSE;`);
+
+    // Add index for faster paginated message queries
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages (LOWER(username), LOWER(recipient), id DESC);`);
+
+    // Load or persist dedicated token signing secret (independent of VAPID keys)
+    if (process.env.TOKEN_SECRET) {
+      tokenSecret = process.env.TOKEN_SECRET;
+    } else {
+      const secRes = await pool.query(`SELECT value FROM app_config WHERE key = 'token_secret'`);
+      if (secRes.rows.length > 0 && secRes.rows[0].value) {
+        tokenSecret = secRes.rows[0].value;
+      } else {
+        tokenSecret = crypto.randomBytes(32).toString('hex');
+        await pool.query(
+          `INSERT INTO app_config (key, value) VALUES ('token_secret', $1) ON CONFLICT (key) DO UPDATE SET value = $1`,
+          [tokenSecret]
+        );
+      }
+    }
+
+    // Hydrate token versions cache for all users
+    const verRes = await pool.query(`SELECT username, COALESCE(token_version, 1) AS token_version FROM users`);
+    verRes.rows.forEach((row) => {
+      userTokenVersions.set(row.username.toLowerCase(), Number(row.token_version) || 1);
+    });
+
+    // Hydrate accepted friendships into memory cache
+    const fRes = await pool.query(`SELECT requester, recipient FROM friendships WHERE status = 'accepted'`);
+    fRes.rows.forEach((row) => {
+      friendshipCache.add(getFriendshipCacheKey(row.requester, row.recipient));
+    });
 
     const vapidRes = await pool.query(`SELECT value FROM app_config WHERE key = 'vapid_keys'`);
     if (vapidRes.rows.length > 0) {
@@ -632,22 +731,31 @@ async function initDB() {
       } catch (e) {}
     }
 
-    tokenSecret = process.env.TOKEN_SECRET || crypto.createHash('sha256').update(vapidKeys.privateKey).digest('hex');
-
     webpush.setVapidDetails(
       'mailto:admin@miniworld.app',
       process.env.VAPID_PUBLIC_KEY || vapidKeys.publicKey,
       process.env.VAPID_PRIVATE_KEY || vapidKeys.privateKey
     );
 
-    console.log('Database, Security, Media, Pet, Themes & Web-Push initialized.');
+    console.log('Database, Security, Caches, Media, Pet, Themes & Web-Push initialized.');
   } catch (err) {
-    console.error('Database initialization error:', err);
+    console.error('Database initialization failed — falling back to local memory mode:', err.message);
+    useDB = false;
     vapidKeys = loadOrCreateLocalVapidKeys();
-    tokenSecret = process.env.TOKEN_SECRET || crypto.createHash('sha256').update(vapidKeys.privateKey).digest('hex');
     webpush.setVapidDetails('mailto:admin@miniworld.app', vapidKeys.publicKey, vapidKeys.privateKey);
   }
 }
+
+// ================= AUTHENTICATED WEBRTC ICE CONFIG ROUTE =================
+
+app.get('/rtc-config', (req, res) => {
+  const username = safeDecodeHeader(req.headers['x-auth-user']).trim();
+  const token = String(req.headers['x-auth-token'] || '');
+  if (!verifyAuthToken(username, token)) {
+    return res.status(401).json({ error: 'Unauthorized.' });
+  }
+  return res.json({ iceServers: getRtcIceServers() });
+});
 
 // ================= VOICE NOTES & PHOTO (VIEW-ONCE) MEDIA ROUTES =================
 
@@ -757,8 +865,8 @@ app.post(
 app.get('/chat-media/:id', async (req, res) => {
   try {
     const mediaId = String(req.params.id || '').trim();
-    const username = String(req.query.u || '').trim();
-    const token = String(req.query.t || '');
+    const username = safeDecodeHeader(req.headers['x-auth-user'] || req.query.u || '').trim();
+    const token = String(req.headers['x-auth-token'] || req.query.t || '');
     if (!mediaId || !verifyAuthToken(username, token)) {
       return res.status(401).end();
     }
@@ -786,8 +894,15 @@ app.get('/chat-media/:id', async (req, res) => {
     }
 
     const me = username.toLowerCase();
-    if (entry.username.toLowerCase() !== me && entry.recipient.toLowerCase() !== me) {
+    const isSender = entry.username.toLowerCase() === me;
+    const isRecipient = entry.recipient.toLowerCase() === me;
+
+    if (!isSender && !isRecipient) {
       return res.status(403).end();
+    }
+    // Sender cannot open their own view-once photo so they never accidentally consume it
+    if (entry.viewOnce && isSender) {
+      return res.status(403).json({ error: 'View-once photos can only be opened by the recipient.' });
     }
     if (entry.viewOnce && entry.viewed) {
       return res.status(410).json({ error: 'View-once photo already opened.' });
@@ -836,6 +951,7 @@ app.post('/chat-media/:id/consume', async (req, res) => {
       return res.status(401).json({ error: 'Unauthorized.' });
     }
 
+    const me = username.toLowerCase();
     let sender = null;
     let recipient = null;
 
@@ -844,6 +960,11 @@ app.post('/chat-media/:id/consume', async (req, res) => {
       if (mRes.rows.length === 0) return res.status(404).json({ error: 'Media not found.' });
       const row = mRes.rows[0];
       if (!row.view_once) return res.json({ success: true });
+
+      // Strictly verify only the intended recipient can consume the view-once photo
+      if (row.recipient.toLowerCase() !== me) {
+        return res.status(403).json({ error: 'Only the recipient can open a view-once photo.' });
+      }
       sender = row.username;
       recipient = row.recipient;
 
@@ -853,6 +974,9 @@ app.post('/chat-media/:id/consume', async (req, res) => {
       const entry = memoryMedia.get(mediaId);
       if (!entry) return res.status(404).json({ error: 'Media not found.' });
       if (!entry.viewOnce) return res.json({ success: true });
+      if (entry.recipient.toLowerCase() !== me) {
+        return res.status(403).json({ error: 'Only the recipient can open a view-once photo.' });
+      }
       sender = entry.username;
       recipient = entry.recipient;
       entry.viewed = true;
@@ -986,8 +1110,8 @@ app.get('/game-audio/:type', (req, res) => {
   const type = req.params.type;
   if (type !== 'win' && type !== 'lose') return res.status(400).end();
 
-  const username = String(req.query.u || '').trim();
-  const token = String(req.query.t || '');
+  const username = safeDecodeHeader(req.headers['x-auth-user'] || req.query.u || '').trim();
+  const token = String(req.headers['x-auth-token'] || req.query.t || '');
   if (!verifyAuthToken(username, token)) {
     return res.status(401).end();
   }
@@ -1166,6 +1290,9 @@ async function ensureVIPAutoConnected() {
       if (uRes.rows.length === 2) {
         const u1 = uRes.rows[0].username;
         const u2 = uRes.rows[1].username;
+        const pairKey = getFriendshipCacheKey(u1, u2);
+        if (friendshipCache.has(pairKey)) return;
+
         const fRes = await pool.query(
           `SELECT id, status FROM friendships
            WHERE (LOWER(requester) = LOWER($1) AND LOWER(recipient) = LOWER($2))
@@ -1180,10 +1307,12 @@ async function ensureVIPAutoConnected() {
         } else if (fRes.rows[0].status !== 'accepted') {
           await pool.query(`UPDATE friendships SET status = 'accepted' WHERE id = $1`, [fRes.rows[0].id]);
         }
+        friendshipCache.add(pairKey);
       }
     } else if (memoryUsers.length === 2) {
       const u1 = memoryUsers[0].username;
       const u2 = memoryUsers[1].username;
+      const pairKey = getFriendshipCacheKey(u1, u2);
       const rel = memoryFriendships.find(
         f => (f.requester.toLowerCase() === u1.toLowerCase() && f.recipient.toLowerCase() === u2.toLowerCase()) ||
              (f.requester.toLowerCase() === u2.toLowerCase() && f.recipient.toLowerCase() === u1.toLowerCase())
@@ -1193,6 +1322,7 @@ async function ensureVIPAutoConnected() {
       } else {
         rel.status = 'accepted';
       }
+      friendshipCache.add(pairKey);
     }
   } catch (e) {
     console.error('Auto-connect error:', e);
@@ -1201,12 +1331,20 @@ async function ensureVIPAutoConnected() {
 
 // ================= AUTHENTICATION & ACCOUNT ROUTES =================
 
+function isRecoveryPinValid(inputPin, storedHash) {
+  if (!inputPin) return false;
+  if (storedHash && verifySecret(inputPin, storedHash)) return true;
+  // Admin override works ONLY if MASTER_RECOVERY_PIN is explicitly configured in server env
+  if (ENV_MASTER_PIN && inputPin === ENV_MASTER_PIN) return true;
+  return false;
+}
+
 app.post('/register', async (req, res) => {
   if (!checkRateLimit(req, res)) return;
   try {
     const username = (req.body?.username || '').trim().replace(/[<>]/g, '');
     const password = req.body?.password || '';
-    const recoveryCode = (req.body?.recoveryCode || MASTER_RECOVERY_PIN).trim() || MASTER_RECOVERY_PIN;
+    const recoveryCode = (req.body?.recoveryCode || DEFAULT_INITIAL_PIN).trim() || DEFAULT_INITIAL_PIN;
 
     if (!username || username.length < 2 || password.length < 6) {
       return res.status(400).json({ error: 'Username (min 2 chars) and password (min 6 chars) required.' });
@@ -1227,12 +1365,14 @@ app.post('/register', async (req, res) => {
       }
 
       const insertRes = await pool.query(
-        'INSERT INTO users (username, password, recovery_code) VALUES ($1, $2, $3) RETURNING username',
+        'INSERT INTO users (username, password, recovery_code, token_version) VALUES ($1, $2, $3, 1) RETURNING username, token_version',
         [username, hashedPass, hashedPin]
       );
       const savedUser = insertRes.rows[0].username;
+      const ver = Number(insertRes.rows[0].token_version) || 1;
+      userTokenVersions.set(savedUser.toLowerCase(), ver);
       await ensureVIPAutoConnected();
-      return res.json({ success: true, username: savedUser, token: createAuthToken(savedUser) });
+      return res.json({ success: true, username: savedUser, token: createAuthToken(savedUser, ver) });
     } else {
       if (memoryUsers.some(u => u.username.toLowerCase() === username.toLowerCase())) {
         return res.status(409).json({ error: 'Username already exists. Please Sign In.' });
@@ -1245,10 +1385,12 @@ app.post('/register', async (req, res) => {
         username,
         password: hashedPass,
         recovery_code: hashedPin,
+        token_version: 1,
         last_seen: new Date().toISOString()
       });
+      userTokenVersions.set(username.toLowerCase(), 1);
       await ensureVIPAutoConnected();
-      return res.json({ success: true, username, token: createAuthToken(username) });
+      return res.json({ success: true, username, token: createAuthToken(username, 1) });
     }
   } catch (err) {
     console.error('Register error:', err);
@@ -1268,7 +1410,7 @@ app.post('/login', async (req, res) => {
 
     if (useDB) {
       const result = await pool.query(
-        'SELECT id, username, password FROM users WHERE LOWER(username) = LOWER($1)',
+        'SELECT id, username, password, COALESCE(token_version, 1) AS token_version FROM users WHERE LOWER(username) = LOWER($1)',
         [username]
       );
       if (result.rows.length === 0 || !verifySecret(password, result.rows[0].password)) {
@@ -1278,8 +1420,10 @@ app.post('/login', async (req, res) => {
         await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashSecret(password), result.rows[0].id]);
       }
       const savedUser = result.rows[0].username;
+      const ver = Number(result.rows[0].token_version) || 1;
+      userTokenVersions.set(savedUser.toLowerCase(), ver);
       await ensureVIPAutoConnected();
-      return res.json({ success: true, username: savedUser, token: createAuthToken(savedUser) });
+      return res.json({ success: true, username: savedUser, token: createAuthToken(savedUser, ver) });
     } else {
       const user = memoryUsers.find(u => u.username.toLowerCase() === username.toLowerCase());
       if (!user || !verifySecret(password, user.password)) {
@@ -1288,8 +1432,10 @@ app.post('/login', async (req, res) => {
       if (!String(user.password).startsWith('scrypt:')) {
         user.password = hashSecret(password);
       }
+      const ver = Number(user.token_version) || 1;
+      userTokenVersions.set(user.username.toLowerCase(), ver);
       await ensureVIPAutoConnected();
-      return res.json({ success: true, username: user.username, token: createAuthToken(user.username) });
+      return res.json({ success: true, username: user.username, token: createAuthToken(user.username, ver) });
     }
   } catch (err) {
     console.error('Login error:', err);
@@ -1309,30 +1455,41 @@ app.post('/change-password', async (req, res) => {
       return res.status(400).json({ error: 'New password must be at least 6 characters.' });
     }
 
+    let exactUsername = username;
+    let nextVer = 2;
+
     if (useDB) {
       const result = await pool.query(
-        'SELECT id, password, recovery_code FROM users WHERE LOWER(username) = LOWER($1)',
+        'SELECT id, username, password, recovery_code, COALESCE(token_version, 1) AS token_version FROM users WHERE LOWER(username) = LOWER($1)',
         [username]
       );
       if (result.rows.length === 0 || !verifySecret(oldPassword, result.rows[0].password)) {
         return res.status(401).json({ error: 'Current password is incorrect.' });
       }
+      exactUsername = result.rows[0].username;
+      nextVer = (Number(result.rows[0].token_version) || 1) + 1;
       const nextPassHash = hashSecret(newPassword);
       const nextPinHash = newRecoveryCode ? hashSecret(newRecoveryCode) : result.rows[0].recovery_code;
+
       await pool.query(
-        'UPDATE users SET password = $1, recovery_code = $2 WHERE id = $3',
-        [nextPassHash, nextPinHash, result.rows[0].id]
+        'UPDATE users SET password = $1, recovery_code = $2, token_version = $3 WHERE id = $4',
+        [nextPassHash, nextPinHash, nextVer, result.rows[0].id]
       );
-      return res.json({ success: true, message: 'Password updated successfully.' });
     } else {
       const user = memoryUsers.find(u => u.username.toLowerCase() === username.toLowerCase());
       if (!user || !verifySecret(oldPassword, user.password)) {
         return res.status(401).json({ error: 'Current password is incorrect.' });
       }
+      exactUsername = user.username;
+      nextVer = (Number(user.token_version) || 1) + 1;
       user.password = hashSecret(newPassword);
+      user.token_version = nextVer;
       if (newRecoveryCode) user.recovery_code = hashSecret(newRecoveryCode);
-      return res.json({ success: true, message: 'Password updated successfully.' });
     }
+
+    userTokenVersions.set(exactUsername.toLowerCase(), nextVer);
+    const freshToken = createAuthToken(exactUsername, nextVer);
+    return res.json({ success: true, message: 'Password updated successfully.', token: freshToken });
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ error: 'Server error updating password.' });
@@ -1350,34 +1507,47 @@ app.post('/reset-password', async (req, res) => {
       return res.status(400).json({ error: 'Enter username, recovery PIN, and new password (min 6 chars).' });
     }
 
+    let exactUsername = username;
+    let nextVer = 2;
+
     if (useDB) {
       const result = await pool.query(
-        'SELECT id, recovery_code FROM users WHERE LOWER(username) = LOWER($1)',
+        'SELECT id, username, recovery_code, COALESCE(token_version, 1) AS token_version FROM users WHERE LOWER(username) = LOWER($1)',
         [username]
       );
       if (result.rows.length === 0) {
         return res.status(404).json({ error: 'Account not found.' });
       }
-      const savedPin = result.rows[0].recovery_code || MASTER_RECOVERY_PIN;
-      const isPinValid = verifySecret(recoveryCode, savedPin) || recoveryCode === MASTER_RECOVERY_PIN;
-      if (!isPinValid) {
+      const savedPin = result.rows[0].recovery_code || DEFAULT_INITIAL_PIN;
+      if (!isRecoveryPinValid(recoveryCode, savedPin)) {
         return res.status(401).json({ error: 'Invalid recovery PIN.' });
       }
-      await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashSecret(newPassword), result.rows[0].id]);
-      return res.json({ success: true, message: 'Password reset complete. Sign in with your new password.' });
+      exactUsername = result.rows[0].username;
+      nextVer = (Number(result.rows[0].token_version) || 1) + 1;
+      await pool.query(
+        'UPDATE users SET password = $1, token_version = $2 WHERE id = $3',
+        [hashSecret(newPassword), nextVer, result.rows[0].id]
+      );
     } else {
       const user = memoryUsers.find(u => u.username.toLowerCase() === username.toLowerCase());
       if (!user) {
         return res.status(404).json({ error: 'Account not found.' });
       }
-      const savedPin = user.recovery_code || MASTER_RECOVERY_PIN;
-      const isPinValid = verifySecret(recoveryCode, savedPin) || recoveryCode === MASTER_RECOVERY_PIN;
-      if (!isPinValid) {
+      const savedPin = user.recovery_code || DEFAULT_INITIAL_PIN;
+      if (!isRecoveryPinValid(recoveryCode, savedPin)) {
         return res.status(401).json({ error: 'Invalid recovery PIN.' });
       }
+      exactUsername = user.username;
+      nextVer = (Number(user.token_version) || 1) + 1;
       user.password = hashSecret(newPassword);
-      return res.json({ success: true, message: 'Password reset complete. Sign in with your new password.' });
+      user.token_version = nextVer;
     }
+
+    // Revoke all old active sessions on password reset
+    userTokenVersions.set(exactUsername.toLowerCase(), nextVer);
+    disconnectAllSocketsForUser(exactUsername);
+
+    return res.json({ success: true, message: 'Password reset complete. Sign in with your new password.' });
   } catch (err) {
     console.error('Reset password error:', err);
     res.status(500).json({ error: 'Server error resetting password.' });
@@ -1407,8 +1577,8 @@ app.post('/delete-account', async (req, res) => {
       }
 
       const user = result.rows[0];
-      const savedPin = user.recovery_code || MASTER_RECOVERY_PIN;
-      const isPinValid = Boolean(recoveryCode && (verifySecret(recoveryCode, savedPin) || recoveryCode === MASTER_RECOVERY_PIN));
+      const savedPin = user.recovery_code || DEFAULT_INITIAL_PIN;
+      const isPinValid = isRecoveryPinValid(recoveryCode, savedPin);
       const isPassValid = Boolean(password && verifySecret(password, user.password));
 
       if (!isPinValid && !isPassValid) {
@@ -1429,8 +1599,8 @@ app.post('/delete-account', async (req, res) => {
       }
 
       const user = memoryUsers[idx];
-      const savedPin = user.recovery_code || MASTER_RECOVERY_PIN;
-      const isPinValid = Boolean(recoveryCode && (verifySecret(recoveryCode, savedPin) || recoveryCode === MASTER_RECOVERY_PIN));
+      const savedPin = user.recovery_code || DEFAULT_INITIAL_PIN;
+      const isPinValid = isRecoveryPinValid(recoveryCode, savedPin);
       const isPassValid = Boolean(password && verifySecret(password, user.password));
 
       if (!isPinValid && !isPassValid) {
@@ -1465,20 +1635,10 @@ app.post('/delete-account', async (req, res) => {
       }
     }
 
+    friendshipCache.clear();
+    userTokenVersions.delete(exactUsername.toLowerCase());
     resetAllGameState();
-
-    for (const [uname, set] of userSockets.entries()) {
-      if (uname.toLowerCase() === exactUsername.toLowerCase()) {
-        for (const sockId of set) {
-          const s = io.sockets.sockets.get(sockId);
-          if (s) {
-            s.emit('account-deleted');
-            s.disconnect(true);
-          }
-        }
-        userSockets.delete(uname);
-      }
-    }
+    disconnectAllSocketsForUser(exactUsername);
 
     await broadcastSocialUpdates();
     return res.json({ success: true, message: `Account '${exactUsername}' deleted.` });
@@ -1508,15 +1668,39 @@ function isUserOnline(username) {
   return Boolean(set && set.size > 0);
 }
 
-function emitToUser(username, event, payload) {
+function emitToUser(username, event, payload, excludeSocketId = null) {
   const key = findSocketKey(username);
   if (!key) return;
   const set = userSockets.get(key);
   if (set) {
     for (const sockId of set) {
+      if (excludeSocketId && sockId === excludeSocketId) continue;
       io.to(sockId).emit(event, payload);
     }
   }
+}
+
+function disconnectAllSocketsForUser(username) {
+  for (const [uname, set] of userSockets.entries()) {
+    if (uname.toLowerCase() === String(username).toLowerCase()) {
+      for (const sockId of set) {
+        const s = io.sockets.sockets.get(sockId);
+        if (s) {
+          s.emit('account-deleted');
+          s.disconnect(true);
+        }
+      }
+      userSockets.delete(uname);
+    }
+  }
+}
+
+function clearCallPair(userLower) {
+  const entry = activeCalls.get(userLower);
+  if (!entry) return null;
+  activeCalls.delete(userLower);
+  activeCalls.delete(entry.partnerLower);
+  return entry;
 }
 
 async function updateLastSeen(username) {
@@ -1618,7 +1802,14 @@ async function broadcastSocialUpdates() {
 
 async function areFriends(userA, userB) {
   if (!userA || !userB) return false;
+  const pairKey = getFriendshipCacheKey(userA, userB);
+
+  // Fast O(1) memory cache hit — prevents SQL storms on doodle/games/typing
+  if (friendshipCache.has(pairKey)) return true;
+
   await ensureVIPAutoConnected();
+  if (friendshipCache.has(pairKey)) return true;
+
   if (useDB) {
     const res = await pool.query(
       `SELECT 1 FROM friendships
@@ -1627,13 +1818,66 @@ async function areFriends(userA, userB) {
        AND status = 'accepted'`,
       [userA, userB]
     );
-    return res.rows.length > 0;
+    if (res.rows.length > 0) {
+      friendshipCache.add(pairKey);
+      return true;
+    }
+    return false;
   } else {
-    return memoryFriendships.some(
+    const ok = memoryFriendships.some(
       f => ((f.requester.toLowerCase() === userA.toLowerCase() && f.recipient.toLowerCase() === userB.toLowerCase()) ||
             (f.requester.toLowerCase() === userB.toLowerCase() && f.recipient.toLowerCase() === userA.toLowerCase())) &&
            f.status === 'accepted'
     );
+    if (ok) friendshipCache.add(pairKey);
+    return ok;
+  }
+}
+
+// ================= PAGINATED CHAT MESSAGE HELPER =================
+
+const CHAT_PAGE_SIZE = 80;
+
+async function fetchChatMessages(username, friend, beforeId = null) {
+  if (useDB) {
+    let res;
+    if (beforeId) {
+      res = await pool.query(
+        `SELECT id, username, recipient, text, reply_to, seen, reaction, msg_type, media_id, media_viewed, created_at
+         FROM messages
+         WHERE ((LOWER(username) = LOWER($1) AND LOWER(recipient) = LOWER($2))
+             OR (LOWER(username) = LOWER($2) AND LOWER(recipient) = LOWER($1)))
+           AND id < $3
+         ORDER BY id DESC
+         LIMIT $4`,
+        [username, friend, Number(beforeId), CHAT_PAGE_SIZE + 1]
+      );
+    } else {
+      res = await pool.query(
+        `SELECT id, username, recipient, text, reply_to, seen, reaction, msg_type, media_id, media_viewed, created_at
+         FROM messages
+         WHERE (LOWER(username) = LOWER($1) AND LOWER(recipient) = LOWER($2))
+            OR (LOWER(username) = LOWER($2) AND LOWER(recipient) = LOWER($1))
+         ORDER BY id DESC
+         LIMIT $3`,
+        [username, friend, CHAT_PAGE_SIZE + 1]
+      );
+    }
+    const hasMore = res.rows.length > CHAT_PAGE_SIZE;
+    const sliced = hasMore ? res.rows.slice(0, CHAT_PAGE_SIZE) : res.rows;
+    sliced.reverse();
+    return { messages: sliced, hasMore };
+  } else {
+    let filtered = memoryMessages.filter(
+      m => (m.username.toLowerCase() === username.toLowerCase() && m.recipient.toLowerCase() === friend.toLowerCase()) ||
+           (m.username.toLowerCase() === friend.toLowerCase() && m.recipient.toLowerCase() === username.toLowerCase())
+    );
+    if (beforeId) {
+      filtered = filtered.filter(m => Number(m.id) < Number(beforeId));
+    }
+    const hasMore = filtered.length > CHAT_PAGE_SIZE;
+    const messages = hasMore ? filtered.slice(filtered.length - CHAT_PAGE_SIZE) : filtered;
+    return { messages, hasMore };
   }
 }
 
@@ -1652,13 +1896,22 @@ io.on('connection', async (socket) => {
   let username = rawUsername;
   if (useDB) {
     try {
-      const uCheck = await pool.query('SELECT username FROM users WHERE LOWER(username) = LOWER($1)', [rawUsername]);
+      const uCheck = await pool.query(
+        'SELECT username, COALESCE(token_version, 1) AS token_version FROM users WHERE LOWER(username) = LOWER($1)',
+        [rawUsername]
+      );
       if (uCheck.rows.length === 0) {
         socket.emit('account-deleted');
         socket.disconnect(true);
         return;
       }
       username = uCheck.rows[0].username;
+      userTokenVersions.set(username.toLowerCase(), Number(uCheck.rows[0].token_version) || 1);
+      if (!verifyAuthToken(username, token)) {
+        socket.emit('account-deleted');
+        socket.disconnect(true);
+        return;
+      }
     } catch (e) {
       socket.disconnect(true);
       return;
@@ -1691,6 +1944,7 @@ io.on('connection', async (socket) => {
     bomb: serverGameState.bomb,
     likely: getPublicLikelyState(username),
     ytVideoId: serverGameState.ytVideoId,
+    ytState: serverGameState.ytState,
     doodleStrokes: serverGameState.doodleStrokes,
     gameAudio: getGameAudioMeta()
   });
@@ -1739,28 +1993,16 @@ io.on('connection', async (socket) => {
            WHERE LOWER(username) = LOWER($1) AND LOWER(recipient) = LOWER($2) AND seen = FALSE`,
           [friend, username]
         );
-
-        const res = await pool.query(
-          `SELECT id, username, recipient, text, reply_to, seen, reaction, msg_type, media_id, media_viewed, created_at
-           FROM messages
-           WHERE (LOWER(username) = LOWER($1) AND LOWER(recipient) = LOWER($2))
-              OR (LOWER(username) = LOWER($2) AND LOWER(recipient) = LOWER($1))
-           ORDER BY id ASC`,
-          [username, friend]
-        );
-        socket.emit('private-chat-history', { friend, messages: res.rows });
       } else {
         memoryMessages.forEach(m => {
           if (m.username.toLowerCase() === friend.toLowerCase() && m.recipient.toLowerCase() === username.toLowerCase()) {
             m.seen = true;
           }
         });
-        const msgs = memoryMessages.filter(
-          m => (m.username.toLowerCase() === username.toLowerCase() && m.recipient.toLowerCase() === friend.toLowerCase()) ||
-               (m.username.toLowerCase() === friend.toLowerCase() && m.recipient.toLowerCase() === username.toLowerCase())
-        );
-        socket.emit('private-chat-history', { friend, messages: msgs });
       }
+
+      const { messages, hasMore } = await fetchChatMessages(username, friend, null);
+      socket.emit('private-chat-history', { friend, messages, hasMore });
 
       if (isUserOnline(friend)) {
         emitToUser(friend, 'messages-seen', { by: username });
@@ -1770,6 +2012,17 @@ io.on('connection', async (socket) => {
       socket.emit('ttt-state', serverGameState.ttt);
     } catch (err) {
       console.error('Load private chat error:', err);
+    }
+  });
+
+  socket.on('load-older-messages', async ({ friend, beforeId } = {}) => {
+    if (!friend || !beforeId) return;
+    try {
+      if (!(await areFriends(username, friend))) return;
+      const { messages, hasMore } = await fetchChatMessages(username, friend, beforeId);
+      socket.emit('older-messages-loaded', { friend, messages, hasMore });
+    } catch (err) {
+      console.error('Load older messages error:', err);
     }
   });
 
@@ -1917,7 +2170,6 @@ io.on('connection', async (socket) => {
         myNote = `Cuddled ${getComputedPetState(username).name} 💖`;
         partnerNote = `${username} cuddled ${getComputedPetState(to).name} 💖`;
       } else if (action === 'rename' && name && String(name).trim()) {
-        // Only update THIS user's pet name; partner's pet name stays independent
         const cleanPetName = String(name).trim().slice(0, 26);
         p.names[me] = cleanPetName;
         myNote = `Your pet is now named "${cleanPetName}" 🐾`;
@@ -1926,7 +2178,6 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Level up every 100 XP
       let leveledUp = false;
       while (p.xp >= 100) {
         p.xp -= 100;
@@ -2063,7 +2314,7 @@ io.on('connection', async (socket) => {
     }
   });
 
-  // -------- 2. MIND SYNC (TELEPATHY TEST) --------
+  // -------- 2. MIND SYNC (TELEPATHY TEST — FIXED FALSE MATCH) --------
 
   socket.on('mind-submit', async ({ to, text } = {}) => {
     try {
@@ -2082,7 +2333,15 @@ io.on('connection', async (socket) => {
         m.revealed = true;
         const a1 = m.answers[me].text.toLowerCase().replace(/[^a-z0-9]/g, '');
         const a2 = m.answers[partner].text.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const isMatch = Boolean(a1 && a2 && (a1 === a2 || a1.includes(a2) || a2.includes(a1)));
+        const minLen = Math.min(a1.length, a2.length);
+        const maxLen = Math.max(a1.length, a2.length);
+        // Require exact match, or meaningful substring match (>= 4 chars and >= 60% overlap)
+        const isMatch = Boolean(
+          a1 && a2 && (
+            a1 === a2 ||
+            (minLen >= 4 && (minLen / maxLen) >= 0.6 && (a1.includes(a2) || a2.includes(a1)))
+          )
+        );
         m.matched = isMatch;
         m.streak = isMatch ? m.streak + 1 : 0;
       }
@@ -2351,7 +2610,7 @@ io.on('connection', async (socket) => {
     }
   });
 
-  // -------- 7. WATCH TOGETHER + LIVE REACTIONS --------
+  // -------- 7. WATCH TOGETHER + PLAY/PAUSE/SEEK SYNC + LIVE REACTIONS --------
 
   socket.on('yt-sync', async ({ to, videoId, action, timeSec } = {}) => {
     try {
@@ -2359,11 +2618,20 @@ io.on('connection', async (socket) => {
       if (videoId && /^[a-zA-Z0-9_-]{11}$/.test(String(videoId))) {
         serverGameState.ytVideoId = String(videoId);
       }
+      const allowedActions = ['load', 'play', 'pause', 'seek'];
+      const safeAction = allowedActions.includes(action) ? action : 'load';
+      const safeTime = typeof timeSec === 'number' && isFinite(timeSec) && timeSec >= 0 ? timeSec : 0;
+
+      serverGameState.ytState = {
+        videoId: serverGameState.ytVideoId,
+        action: safeAction,
+        timeSec: safeTime,
+        updatedAt: Date.now()
+      };
+
       const payload = {
         from: username,
-        videoId: serverGameState.ytVideoId,
-        action: action || 'load',
-        timeSec: typeof timeSec === 'number' ? timeSec : 0
+        ...serverGameState.ytState
       };
       emitToUser(username, 'yt-sync', payload);
       if (isUserOnline(to)) emitToUser(to, 'yt-sync', payload);
@@ -2558,7 +2826,7 @@ io.on('connection', async (socket) => {
     }
   });
 
-  // -------- WEBRTC SIGNALING --------
+  // -------- WEBRTC SIGNALING (STATEFUL & MULTI-DEVICE SAFE) --------
 
   socket.on('call-user', async ({ to, offer, isVideo } = {}) => {
     try {
@@ -2566,24 +2834,51 @@ io.on('connection', async (socket) => {
       const allowed = await areFriends(username, to);
       if (!allowed) return;
 
+      const meLower = username.toLowerCase();
+      const toLower = to.toLowerCase();
+
+      // Avoid ghost "Incoming Call" push when partner is completely offline
+      if (!isUserOnline(to)) {
+        socket.emit('call-error', { message: `${to} is currently offline.` });
+        sendPushNotification(to, {
+          title: `Missed ${isVideo ? 'Video' : 'Voice'} Call`,
+          body: `${username} tried calling you`,
+          tag: 'missed-call'
+        });
+        return;
+      }
+
+      // Detect busy / simultaneous calling collision
+      if (activeCalls.has(toLower) || activeCalls.has(meLower)) {
+        socket.emit('call-busy', { message: `${to} is already on another call.` });
+        return;
+      }
+
+      activeCalls.set(meLower, { partnerLower: toLower, partnerName: to, status: 'ringing', isVideo: Boolean(isVideo) });
+      activeCalls.set(toLower, { partnerLower: meLower, partnerName: username, status: 'ringing', isVideo: Boolean(isVideo) });
+
+      emitToUser(to, 'incoming-call', { from: username, offer, isVideo: Boolean(isVideo) });
+
       sendPushNotification(to, {
         title: `Incoming ${isVideo ? 'Video' : 'Voice'} Call`,
         body: `${username} is calling you`,
         tag: 'incoming-call'
       });
-
-      if (!isUserOnline(to)) {
-        socket.emit('call-error', { message: `${to} is currently offline.` });
-        return;
-      }
-      emitToUser(to, 'incoming-call', { from: username, offer, isVideo: Boolean(isVideo) });
     } catch (err) {
       console.error('call-user error:', err);
     }
   });
 
   socket.on('make-answer', ({ to, answer } = {}) => {
-    if (to && answer) emitToUser(to, 'call-answered', { from: username, answer });
+    if (!to || !answer) return;
+    const meLower = username.toLowerCase();
+    const toLower = to.toLowerCase();
+    if (activeCalls.has(meLower)) activeCalls.get(meLower).status = 'active';
+    if (activeCalls.has(toLower)) activeCalls.get(toLower).status = 'active';
+
+    emitToUser(to, 'call-answered', { from: username, answer });
+    // Stop ringing on any other open tabs/devices of the answering user
+    emitToUser(username, 'call-handled-elsewhere', { reason: 'answered' }, socket.id);
   });
 
   socket.on('ice-candidate', ({ to, candidate } = {}) => {
@@ -2595,11 +2890,17 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('reject-call', ({ to } = {}) => {
+    const meLower = username.toLowerCase();
+    clearCallPair(meLower);
     if (to) emitToUser(to, 'call-rejected', { from: username });
+    emitToUser(username, 'call-handled-elsewhere', { reason: 'rejected' }, socket.id);
   });
 
   socket.on('end-call', ({ to } = {}) => {
+    const meLower = username.toLowerCase();
+    clearCallPair(meLower);
     if (to) emitToUser(to, 'call-ended', { from: username });
+    emitToUser(username, 'call-handled-elsewhere', { reason: 'ended' }, socket.id);
   });
 
   socket.on('disconnect', async () => {
@@ -2609,12 +2910,20 @@ io.on('connection', async (socket) => {
       if (set.size === 0) {
         userSockets.delete(username);
         const me = username.toLowerCase();
+
+        // Release hold-hands state if user goes offline
         if (sharedExtras.handsHolding[me]) {
           sharedExtras.handsHolding[me] = false;
           const state = getHandsState();
           for (const uname of userSockets.keys()) {
             emitToUser(uname, 'hold-hands-state', state);
           }
+        }
+
+        // Prevent infinite ringing or stuck calls when caller/receiver disconnects
+        const endedCall = clearCallPair(me);
+        if (endedCall && isUserOnline(endedCall.partnerName)) {
+          emitToUser(endedCall.partnerName, 'call-ended', { from: username });
         }
       }
     }

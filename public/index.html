@@ -4,7 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#140718" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>MINI-WORLD</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ec4899'/%3E%3Cstop offset='100%25' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23g)'/%3E%3Ctext x='50' y='67' font-size='52' text-anchor='middle'%3E%F0%9F%92%96%3C/text%3E%3C/svg%3E" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -221,7 +224,6 @@
               <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
             </button>
           </div>
-          <button type="button" id="stealth-panic-btn" class="call-action-btn stealth-trigger" title="Calculator Mode">🧮</button>
           <button type="button" id="header-settings-btn" class="call-action-btn" title="Settings">
             <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="12" cy="5" r="1"/><circle cx="12" cy="19" r="1"/></svg>
           </button>
@@ -239,6 +241,7 @@
           <button type="button" id="open-hands-btn" class="quick-chip-btn" title="Hold Hands Live Heartbeat">💓</button>
           <button type="button" id="quick-theme-btn" class="quick-chip-btn" title="Switch Live Theme">🎨</button>
           <button type="button" id="quick-chaos-btn" class="quick-chip-btn" title="Live Typing Preview">👀</button>
+          <button type="button" id="stealth-panic-btn" class="quick-chip-btn" title="Calculator Stealth Mode">🧮</button>
         </div>
       </div>
 
@@ -256,6 +259,10 @@
           <p style="font-size:0.8rem;color:var(--text-muted);margin-top:6px;">Messages, calls, games, pet, doodles &amp; secret notes for two.</p>
           <button type="button" id="empty-open-menu-btn" class="primary-btn" style="margin-top:14px;">Open Chat</button>
         </div>
+
+        <button type="button" id="load-older-btn" class="load-older-btn" style="display: none;">
+          ↑ Load older messages
+        </button>
 
         <ul id="messages" class="messages-list"></ul>
       </div>
@@ -377,7 +384,7 @@
         <input type="text" id="photo-caption-input" placeholder="Add a caption..." maxlength="200" />
         <label class="view-once-toggle-row">
           <input type="checkbox" id="photo-view-once-checkbox" class="toggle-switch" />
-          <span>🔥 <strong>View Once</strong> — disappears after opening</span>
+          <span>🔥 <strong>View Once</strong> — disappears after partner opens</span>
         </label>
         <div class="confirm-actions" style="margin-top:6px;">
           <button type="button" id="cancel-photo-send-btn" class="mini-btn">Cancel</button>
@@ -557,7 +564,7 @@
         </div>
       </div>
 
-      <!-- Game Mode Header (With Dedicated Game Settings Button) -->
+      <!-- Game Mode Header -->
       <div class="settings-header game-foreground">
         <div class="game-mode-heading-wrap">
           <span class="game-mode-kicker">Play Together</span>
@@ -770,9 +777,9 @@
           <button type="button" id="likely-next-btn" class="primary-btn small-btn" style="max-width:320px;margin:10px auto 0;display:block;">Next Question →</button>
         </div>
 
-        <!-- 7. WATCH TOGETHER + LIVE REACTIONS -->
+        <!-- 7. WATCH TOGETHER + PLAY/PAUSE SYNC + LIVE REACTIONS -->
         <div id="gtab-watch" class="game-panel">
-          <p class="game-hint">Paste any YouTube link &amp; send live reactions while watching</p>
+          <p class="game-hint">Paste any YouTube link &amp; sync playback together</p>
           <form id="yt-load-form" class="yt-load-row">
             <input type="text" id="yt-url-input" placeholder="Paste YouTube link or video ID" required />
             <button type="submit" class="mini-btn primary">Load</button>
@@ -780,13 +787,14 @@
 
           <div id="yt-player-box" class="yt-player-box fullscreen-yt-box">
             <div id="yt-empty-msg" class="yt-empty-msg">No video loaded yet. Paste a YouTube link above.</div>
-            <iframe
-              id="yt-iframe"
-              style="display:none;"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowfullscreen
-            ></iframe>
+            <div id="yt-player-mount" class="yt-player-mount" style="display:none;"></div>
             <div id="watch-reaction-stage" class="watch-reaction-stage"></div>
+          </div>
+
+          <div id="yt-sync-controls" class="yt-sync-controls" style="display: none;">
+            <button type="button" id="yt-sync-play-btn" class="mini-btn primary">▶ Sync Play</button>
+            <button type="button" id="yt-sync-pause-btn" class="mini-btn">⏸ Sync Pause</button>
+            <button type="button" id="yt-sync-time-btn" class="mini-btn sky-pill-btn">🔄 Sync Here</button>
           </div>
 
           <div class="watch-reaction-bar">
@@ -1039,7 +1047,7 @@
           <span id="active-call-avatar">U</span>
         </div>
         <h3 id="active-call-username">Connected</h3>
-        <p id="audio-mode-label" class="audio-mode-sub">Earpiece Mode</p>
+        <p id="audio-mode-label" class="audio-mode-sub">Connected</p>
       </div>
 
       <div class="call-top-bar">
@@ -1047,7 +1055,12 @@
         <span id="call-timer">00:00</span>
       </div>
 
+      <div id="call-reconnecting-pill" class="call-reconnecting-pill" style="display: none;">Reconnecting...</div>
       <div id="remote-status-pill" class="remote-status-pill" style="display: none;"></div>
+
+      <button type="button" id="call-audio-unlock-btn" class="call-audio-unlock-btn" style="display: none;">
+        🔊 Tap to enable call audio / video
+      </button>
 
       <div id="local-video-wrap" class="local-video-pip" title="Tap to switch view">
         <video id="local-video" muted autoplay playsinline></video>
@@ -1057,7 +1070,7 @@
         <button type="button" id="toggle-mic-btn" class="ctrl-btn" title="Mute">🎤</button>
         <button type="button" id="toggle-cam-btn" class="ctrl-btn" title="Camera">📷</button>
         <button type="button" id="flip-cam-btn" class="ctrl-btn" title="Switch Camera">🔄</button>
-        <button type="button" id="toggle-speaker-btn" class="ctrl-btn" title="Audio Output">👂</button>
+        <button type="button" id="toggle-speaker-btn" class="ctrl-btn" title="Audio Output">🔊</button>
         <button type="button" id="end-call-btn" class="ctrl-btn end-call" title="End Call">✕</button>
       </div>
     </div>
