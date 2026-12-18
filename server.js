@@ -31,7 +31,9 @@ app.use(express.json({ limit: '32kb' }));
 app.use(express.urlencoded({ extended: true, limit: '32kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-let useDB = Boolean(process.env.DATABASE_URL);
+const useDB = Boolean(process.env.DATABASE_URL);
+let dbReady = !useDB;
+let dbInitPromise = null;
 let pool = null;
 
 if (useDB) {
@@ -40,7 +42,8 @@ if (useDB) {
     ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false },
     max: 10,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+    connectionTimeoutMillis: 30000,
+    keepAlive: true
   });
 
   // Prevent process crash when Neon closes idle connections
@@ -49,7 +52,7 @@ if (useDB) {
   });
 }
 
-// Local Memory Fallback Stores (used when DATABASE_URL is not set or DB init fails)
+// Local Memory Fallback Stores (used ONLY when DATABASE_URL is not configured)
 const memoryUsers = [];
 const memoryFriendships = [];
 const memoryMessages = [];
@@ -69,6 +72,44 @@ const LOCAL_VAPID_FILE = path.join(__dirname, '.vapid.json');
 
 let vapidKeys = null;
 let tokenSecret = process.env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+
+async function ensureDBReady() {
+  if (!useDB || dbReady) return true;
+  if (!dbInitPromise) {
+    dbInitPromise = initDB().finally(() => {
+      dbInitPromise = null;
+    });
+  }
+  await dbInitPromise;
+  return dbReady;
+}
+
+// Guard all DB-backed API routes so sleeping Neon DB wakes up cleanly before handling requests
+app.use(
+  [
+    '/login',
+    '/register',
+    '/change-password',
+    '/reset-password',
+    '/delete-account',
+    '/rtc-config',
+    '/chat-media',
+    '/game-audio',
+    '/game-audio-meta',
+    '/vapid-public-key',
+    '/subscribe',
+    '/test-push'
+  ],
+  async (req, res, next) => {
+    if (useDB && !dbReady) {
+      const ok = await ensureDBReady();
+      if (!ok) {
+        return res.status(503).json({ error: 'Database is waking up. Please try again in 5 seconds.' });
+      }
+    }
+    next();
+  }
+);
 
 // ================= WEBRTC ICE SERVERS CONFIG =================
 
@@ -506,7 +547,6 @@ function verifyAuthToken(username, token) {
 
 const authAttempts = new Map();
 function checkRateLimit(req, res) {
-  // Uses Express trust proxy safely instead of trusting spoofable raw headers
   const ip = req.ip || req.socket.remoteAddress || 'local';
   const now = Date.now();
 
@@ -561,189 +601,196 @@ async function initDB() {
   if (!useDB) {
     vapidKeys = loadOrCreateLocalVapidKeys();
     webpush.setVapidDetails('mailto:admin@miniworld.app', vapidKeys.publicKey, vapidKeys.privateKey);
+    dbReady = true;
     console.log('Running in local memory mode.');
     return;
   }
 
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        username VARCHAR(50) UNIQUE NOT NULL,
-        password VARCHAR(255) NOT NULL,
-        recovery_code VARCHAR(255) DEFAULT '0119',
-        token_version INTEGER DEFAULT 1,
-        last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS users (
+          id SERIAL PRIMARY KEY,
+          username VARCHAR(50) UNIQUE NOT NULL,
+          password VARCHAR(255) NOT NULL,
+          recovery_code VARCHAR(255) DEFAULT '0119',
+          token_version INTEGER DEFAULT 1,
+          last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS friendships (
-        id SERIAL PRIMARY KEY,
-        requester VARCHAR(50) NOT NULL,
-        recipient VARCHAR(50) NOT NULL,
-        status VARCHAR(20) NOT NULL DEFAULT 'pending',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT unique_friendship UNIQUE (requester, recipient)
-      );
-    `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS friendships (
+          id SERIAL PRIMARY KEY,
+          requester VARCHAR(50) NOT NULL,
+          recipient VARCHAR(50) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'pending',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT unique_friendship UNIQUE (requester, recipient)
+        );
+      `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS messages (
-        id SERIAL PRIMARY KEY,
-        username VARCHAR(50),
-        recipient VARCHAR(50),
-        text TEXT NOT NULL,
-        reply_to JSONB DEFAULT NULL,
-        seen BOOLEAN DEFAULT FALSE,
-        reaction VARCHAR(16) DEFAULT NULL,
-        msg_type VARCHAR(20) DEFAULT 'text',
-        media_id VARCHAR(64) DEFAULT NULL,
-        media_viewed BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id SERIAL PRIMARY KEY,
+          username VARCHAR(50),
+          recipient VARCHAR(50),
+          text TEXT NOT NULL,
+          reply_to JSONB DEFAULT NULL,
+          seen BOOLEAN DEFAULT FALSE,
+          reaction VARCHAR(16) DEFAULT NULL,
+          msg_type VARCHAR(20) DEFAULT 'text',
+          media_id VARCHAR(64) DEFAULT NULL,
+          media_viewed BOOLEAN DEFAULT FALSE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS chat_media (
-        id VARCHAR(64) PRIMARY KEY,
-        username VARCHAR(50) NOT NULL,
-        recipient VARCHAR(50) NOT NULL,
-        media_type VARCHAR(20) NOT NULL,
-        mime VARCHAR(64) NOT NULL,
-        data TEXT NOT NULL,
-        view_once BOOLEAN DEFAULT FALSE,
-        viewed BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS chat_media (
+          id VARCHAR(64) PRIMARY KEY,
+          username VARCHAR(50) NOT NULL,
+          recipient VARCHAR(50) NOT NULL,
+          media_type VARCHAR(20) NOT NULL,
+          mime VARCHAR(64) NOT NULL,
+          data TEXT NOT NULL,
+          view_once BOOLEAN DEFAULT FALSE,
+          viewed BOOLEAN DEFAULT FALSE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS push_subscriptions (
-        id SERIAL PRIMARY KEY,
-        username VARCHAR(50) NOT NULL,
-        endpoint TEXT UNIQUE NOT NULL,
-        subscription TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          id SERIAL PRIMARY KEY,
+          username VARCHAR(50) NOT NULL,
+          endpoint TEXT UNIQUE NOT NULL,
+          subscription TEXT NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS app_config (
-        key VARCHAR(50) PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-    `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS app_config (
+          key VARCHAR(50) PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
 
-    // Safe schema migrations for existing databases
-    await pool.query(`ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255);`);
-    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_code VARCHAR(255) DEFAULT '0119';`);
-    await pool.query(`ALTER TABLE users ALTER COLUMN recovery_code TYPE VARCHAR(255);`);
-    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1;`);
-    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP;`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS username VARCHAR(50);`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS recipient VARCHAR(50);`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to JSONB DEFAULT NULL;`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS seen BOOLEAN DEFAULT FALSE;`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS reaction VARCHAR(16) DEFAULT NULL;`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS msg_type VARCHAR(20) DEFAULT 'text';`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64) DEFAULT NULL;`);
-    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_viewed BOOLEAN DEFAULT FALSE;`);
+      // Safe schema migrations for existing databases
+      await pool.query(`ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255);`);
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_code VARCHAR(255) DEFAULT '0119';`);
+      await pool.query(`ALTER TABLE users ALTER COLUMN recovery_code TYPE VARCHAR(255);`);
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1;`);
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP;`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS username VARCHAR(50);`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS recipient VARCHAR(50);`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to JSONB DEFAULT NULL;`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS seen BOOLEAN DEFAULT FALSE;`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS reaction VARCHAR(16) DEFAULT NULL;`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS msg_type VARCHAR(20) DEFAULT 'text';`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64) DEFAULT NULL;`);
+      await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_viewed BOOLEAN DEFAULT FALSE;`);
 
-    // Add index for faster paginated message queries
-    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages (LOWER(username), LOWER(recipient), id DESC);`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages (LOWER(username), LOWER(recipient), id DESC);`);
 
-    // Load or persist dedicated token signing secret (independent of VAPID keys)
-    if (process.env.TOKEN_SECRET) {
-      tokenSecret = process.env.TOKEN_SECRET;
-    } else {
-      const secRes = await pool.query(`SELECT value FROM app_config WHERE key = 'token_secret'`);
-      if (secRes.rows.length > 0 && secRes.rows[0].value) {
-        tokenSecret = secRes.rows[0].value;
+      // Load or persist dedicated token signing secret (independent of VAPID keys)
+      if (process.env.TOKEN_SECRET) {
+        tokenSecret = process.env.TOKEN_SECRET;
       } else {
-        tokenSecret = crypto.randomBytes(32).toString('hex');
+        const secRes = await pool.query(`SELECT value FROM app_config WHERE key = 'token_secret'`);
+        if (secRes.rows.length > 0 && secRes.rows[0].value) {
+          tokenSecret = secRes.rows[0].value;
+        } else {
+          tokenSecret = crypto.randomBytes(32).toString('hex');
+          await pool.query(
+            `INSERT INTO app_config (key, value) VALUES ('token_secret', $1) ON CONFLICT (key) DO UPDATE SET value = $1`,
+            [tokenSecret]
+          );
+        }
+      }
+
+      // Hydrate token versions cache for all users
+      const verRes = await pool.query(`SELECT username, COALESCE(token_version, 1) AS token_version FROM users`);
+      verRes.rows.forEach((row) => {
+        userTokenVersions.set(row.username.toLowerCase(), Number(row.token_version) || 1);
+      });
+
+      // Hydrate accepted friendships into memory cache
+      const fRes = await pool.query(`SELECT requester, recipient FROM friendships WHERE status = 'accepted'`);
+      fRes.rows.forEach((row) => {
+        friendshipCache.add(getFriendshipCacheKey(row.requester, row.recipient));
+      });
+
+      const vapidRes = await pool.query(`SELECT value FROM app_config WHERE key = 'vapid_keys'`);
+      if (vapidRes.rows.length > 0) {
+        vapidKeys = JSON.parse(vapidRes.rows[0].value);
+      } else {
+        vapidKeys = loadOrCreateLocalVapidKeys();
         await pool.query(
-          `INSERT INTO app_config (key, value) VALUES ('token_secret', $1) ON CONFLICT (key) DO UPDATE SET value = $1`,
-          [tokenSecret]
+          `INSERT INTO app_config (key, value) VALUES ('vapid_keys', $1)`,
+          [JSON.stringify(vapidKeys)]
         );
       }
-    }
 
-    // Hydrate token versions cache for all users
-    const verRes = await pool.query(`SELECT username, COALESCE(token_version, 1) AS token_version FROM users`);
-    verRes.rows.forEach((row) => {
-      userTokenVersions.set(row.username.toLowerCase(), Number(row.token_version) || 1);
-    });
+      // Restore persisted custom game songs
+      for (const type of ['win', 'lose']) {
+        const aRes = await pool.query(`SELECT value FROM app_config WHERE key = $1`, [`game_audio_${type}`]);
+        if (aRes.rows.length > 0) {
+          try {
+            const saved = JSON.parse(aRes.rows[0].value);
+            if (saved && saved.base64) {
+              gameAudioStore[type] = {
+                buffer: Buffer.from(saved.base64, 'base64'),
+                mime: saved.mime || 'audio/mpeg',
+                name: saved.name || 'Custom Song',
+                setBy: saved.setBy || 'Partner',
+                startSec: Number(saved.startSec) || 0,
+                updatedAt: Number(saved.updatedAt) || Date.now()
+              };
+            }
+          } catch (e) {}
+        }
+      }
 
-    // Hydrate accepted friendships into memory cache
-    const fRes = await pool.query(`SELECT requester, recipient FROM friendships WHERE status = 'accepted'`);
-    fRes.rows.forEach((row) => {
-      friendshipCache.add(getFriendshipCacheKey(row.requester, row.recipient));
-    });
-
-    const vapidRes = await pool.query(`SELECT value FROM app_config WHERE key = 'vapid_keys'`);
-    if (vapidRes.rows.length > 0) {
-      vapidKeys = JSON.parse(vapidRes.rows[0].value);
-    } else {
-      vapidKeys = loadOrCreateLocalVapidKeys();
-      await pool.query(
-        `INSERT INTO app_config (key, value) VALUES ('vapid_keys', $1)`,
-        [JSON.stringify(vapidKeys)]
-      );
-    }
-
-    // Restore persisted custom game songs
-    for (const type of ['win', 'lose']) {
-      const aRes = await pool.query(`SELECT value FROM app_config WHERE key = $1`, [`game_audio_${type}`]);
-      if (aRes.rows.length > 0) {
+      // Restore persisted Theme, Pet, and Sticky Note
+      const cfgRes = await pool.query(`SELECT key, value FROM app_config WHERE key IN ('chat_theme', 'couple_pet', 'sticky_note')`);
+      for (const row of cfgRes.rows) {
         try {
-          const saved = JSON.parse(aRes.rows[0].value);
-          if (saved && saved.base64) {
-            gameAudioStore[type] = {
-              buffer: Buffer.from(saved.base64, 'base64'),
-              mime: saved.mime || 'audio/mpeg',
-              name: saved.name || 'Custom Song',
-              setBy: saved.setBy || 'Partner',
-              startSec: Number(saved.startSec) || 0,
-              updatedAt: Number(saved.updatedAt) || Date.now()
+          const parsed = JSON.parse(row.value);
+          if (row.key === 'chat_theme' && ALLOWED_THEMES.includes(parsed.theme)) {
+            sharedExtras.theme = parsed.theme;
+          } else if (row.key === 'couple_pet' && parsed && typeof parsed === 'object') {
+            sharedExtras.pet = {
+              ...sharedExtras.pet,
+              ...parsed,
+              names: (parsed.names && typeof parsed.names === 'object') ? parsed.names : {}
             };
+          } else if (row.key === 'sticky_note' && parsed && typeof parsed === 'object') {
+            sharedExtras.sticky = { ...sharedExtras.sticky, ...parsed };
           }
         } catch (e) {}
       }
+
+      webpush.setVapidDetails(
+        'mailto:admin@miniworld.app',
+        process.env.VAPID_PUBLIC_KEY || vapidKeys.publicKey,
+        process.env.VAPID_PRIVATE_KEY || vapidKeys.privateKey
+      );
+
+      dbReady = true;
+      console.log('Database, Security, Caches, Media, Pet, Themes & Web-Push initialized.');
+      return;
+    } catch (err) {
+      console.error(`DB init attempt ${attempt}/${maxAttempts} failed:`, err.message);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
     }
-
-    // Restore persisted Theme, Pet, and Sticky Note
-    const cfgRes = await pool.query(`SELECT key, value FROM app_config WHERE key IN ('chat_theme', 'couple_pet', 'sticky_note')`);
-    for (const row of cfgRes.rows) {
-      try {
-        const parsed = JSON.parse(row.value);
-        if (row.key === 'chat_theme' && ALLOWED_THEMES.includes(parsed.theme)) {
-          sharedExtras.theme = parsed.theme;
-        } else if (row.key === 'couple_pet' && parsed && typeof parsed === 'object') {
-          sharedExtras.pet = {
-            ...sharedExtras.pet,
-            ...parsed,
-            names: (parsed.names && typeof parsed.names === 'object') ? parsed.names : {}
-          };
-        } else if (row.key === 'sticky_note' && parsed && typeof parsed === 'object') {
-          sharedExtras.sticky = { ...sharedExtras.sticky, ...parsed };
-        }
-      } catch (e) {}
-    }
-
-    webpush.setVapidDetails(
-      'mailto:admin@miniworld.app',
-      process.env.VAPID_PUBLIC_KEY || vapidKeys.publicKey,
-      process.env.VAPID_PRIVATE_KEY || vapidKeys.privateKey
-    );
-
-    console.log('Database, Security, Caches, Media, Pet, Themes & Web-Push initialized.');
-  } catch (err) {
-    console.error('Database initialization failed — falling back to local memory mode:', err.message);
-    useDB = false;
-    vapidKeys = loadOrCreateLocalVapidKeys();
-    webpush.setVapidDetails('mailto:admin@miniworld.app', vapidKeys.publicKey, vapidKeys.privateKey);
   }
+
+  console.error('Database still waking up — will auto-retry on next request.');
 }
 
 // ================= AUTHENTICATED WEBRTC ICE CONFIG ROUTE =================
@@ -900,7 +947,6 @@ app.get('/chat-media/:id', async (req, res) => {
     if (!isSender && !isRecipient) {
       return res.status(403).end();
     }
-    // Sender cannot open their own view-once photo so they never accidentally consume it
     if (entry.viewOnce && isSender) {
       return res.status(403).json({ error: 'View-once photos can only be opened by the recipient.' });
     }
@@ -961,7 +1007,6 @@ app.post('/chat-media/:id/consume', async (req, res) => {
       const row = mRes.rows[0];
       if (!row.view_once) return res.json({ success: true });
 
-      // Strictly verify only the intended recipient can consume the view-once photo
       if (row.recipient.toLowerCase() !== me) {
         return res.status(403).json({ error: 'Only the recipient can open a view-once photo.' });
       }
@@ -1328,7 +1373,6 @@ async function ensureVIPAutoConnected() {
     console.error('Auto-connect error:', e);
   }
 }
-
 // ================= AUTHENTICATION & ACCOUNT ROUTES =================
 
 function isRecoveryPinValid(inputPin, storedHash) {
@@ -1884,6 +1928,15 @@ async function fetchChatMessages(username, friend, beforeId = null) {
 // ================= SOCKET.IO ENGINE =================
 
 io.on('connection', async (socket) => {
+  // Wait for sleeping database to wake up before authenticating the socket
+  if (useDB && !dbReady) {
+    const ok = await ensureDBReady();
+    if (!ok) {
+      socket.disconnect(true);
+      return;
+    }
+  }
+
   const rawUsername = (socket.handshake.query?.username || '').trim();
   const token = socket.handshake.auth?.token || socket.handshake.query?.token || '';
 
@@ -2933,8 +2986,7 @@ io.on('connection', async (socket) => {
 });
 
 const PORT = process.env.PORT || 3000;
-initDB().finally(() => {
-  server.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-  });
+server.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+  ensureDBReady();
 });
